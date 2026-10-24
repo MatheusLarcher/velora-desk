@@ -46,6 +46,8 @@ import java.io.FileOutputStream
 class MainActivity : FlutterActivity() {
     companion object {
         var flutterMethodChannel: MethodChannel? = null
+        // Files shared to Velora that Flutter has not taken yet.
+        private val sharedFiles = mutableListOf<String>()
         private var _rdClipboardManager: RdClipboardManager? = null
         val rdClipboardManager: RdClipboardManager?
             get() = _rdClipboardManager;
@@ -229,6 +231,57 @@ class MainActivity : FlutterActivity() {
             _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             FFI.setClipboardManager(_rdClipboardManager!!)
         }
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    // Files shared to Velora from another app ("Share > Velora"). They are copied to the
+    // app cache, then Flutter asks which PC receives them.
+    @Suppress("DEPRECATION")
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+        val uris = linkedSetOf<Uri>()
+        if (intent.action == Intent.ACTION_SEND) {
+            (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let { uris.add(it) }
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
+        }
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { uris.add(it) }
+        }
+        // Handled once, also when the activity is recreated.
+        intent.action = null
+        if (uris.isEmpty()) return
+        thread {
+            val root = File(cacheDir, "velora-share")
+            root.listFiles()?.forEach { old ->
+                if (System.currentTimeMillis() - old.lastModified() > 24 * 3600 * 1000L) old.deleteRecursively()
+            }
+            val dir = File(root, System.currentTimeMillis().toString()).apply { mkdirs() }
+            val paths = mutableListOf<String>()
+            uris.forEach { uri ->
+                val raw = displayName(uri) ?: uri.lastPathSegment ?: "arquivo"
+                val name = raw.substringAfterLast('/').substringAfterLast('\\')
+                    .replace(Regex("[\\u0000-\\u001f:*?\"<>|]"), "_").ifBlank { "arquivo" }
+                var dest = File(dir, name)
+                var n = 1
+                while (dest.exists()) {
+                    dest = File(dir, "${name.substringBeforeLast('.')} ($n)" +
+                        if (name.contains('.')) ".${name.substringAfterLast('.')}" else "")
+                    n++
+                }
+                if (copyDocumentToFile(uri, dest)) paths.add(dest.absolutePath)
+            }
+            if (paths.isEmpty()) return@thread
+            synchronized(sharedFiles) { sharedFiles.addAll(paths) }
+            runOnUiThread { flutterMethodChannel?.invokeMethod("velora_shared_files", null) }
+        }
     }
 
     override fun onDestroy() {
@@ -393,6 +446,14 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.success(false)
                     }
+                }
+                "velora_take_shared_files" -> {
+                    val files = synchronized(sharedFiles) {
+                        val copy = sharedFiles.toList()
+                        sharedFiles.clear()
+                        copy
+                    }
+                    result.success(files)
                 }
                 PICK_IMPORT_FILES -> {
                     if (pendingPicker != null) {

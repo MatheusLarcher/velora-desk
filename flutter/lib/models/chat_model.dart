@@ -461,6 +461,12 @@ class ChatModel with ChangeNotifier {
     final result = await FilePicker.platform.pickFiles(allowMultiple: false);
     final path = result?.files.single.path;
     if (path == null || path.isEmpty) return;
+    await sendFile(path);
+  }
+
+  /// Sends a local file to the peer; it lands in that PC's received-files folder.
+  Future<void> sendFile(String path) async {
+    if (!canSendFile) return;
     final name = path.split(RegExp(r'[\\/]')).last;
     final id = _nextChatFileJob++;
     _chatFileJobs[id] = name;
@@ -483,14 +489,17 @@ class ChatModel with ChangeNotifier {
     if (name == 'job_done') {
       final fileName = _chatFileJobs.remove(id);
       _addOwnNote('Arquivo "$fileName" enviado.');
+      showToast('Arquivo "$fileName" enviado.');
       bind.sessionSendChat(
           sessionId: sessionId,
           text: 'Enviei o arquivo "$fileName". Ele está na pasta de arquivos '
               'recebidos do Velora (por padrão, Downloads).');
     } else if (name == 'job_error') {
       final fileName = _chatFileJobs.remove(id);
-      _addOwnNote(
-          'Não foi possível enviar "$fileName": ${evt['err'] ?? 'erro desconhecido'}');
+      final msg =
+          'Não foi possível enviar "$fileName": ${evt['err'] ?? 'erro desconhecido'}';
+      _addOwnNote(msg);
+      showToast(msg);
     }
     return true;
   }
