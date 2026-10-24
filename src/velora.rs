@@ -92,6 +92,12 @@ pub fn apply_builtin() {
         .write()
         .unwrap()
         .insert("hide-powered-by-me".to_owned(), "Y".to_owned());
+    // No account login: hides the Account tab, the Login buttons and the address book
+    // and group tabs that need an account.
+    config::HARD_SETTINGS
+        .write()
+        .unwrap()
+        .insert("disable-account".to_owned(), "Y".to_owned());
     // Defaults the user can still change in Settings > Security.
     let mut defaults = config::DEFAULT_SETTINGS.write().unwrap();
     defaults.insert("allow-remote-config-modification".to_owned(), "Y".to_owned());
