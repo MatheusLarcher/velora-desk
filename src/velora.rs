@@ -1,8 +1,6 @@
 use base::config::keys;
-use hbb_common::{
-    config, log,
-    message_proto::{file_action, FileAction},
-};
+use base::message_proto::{file_action, FileAction};
+use hbb_common::{config, log};
 
 const APP_NAME: &str = "Velora";
 const RENDEZVOUS_SERVER: &str = match option_env!("VELORA_RENDEZVOUS_SERVER") {
