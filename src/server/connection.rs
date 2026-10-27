@@ -363,6 +363,7 @@ pub struct Connection {
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
+    velora_chat_files: crate::velora::ChatFiles,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
     file_transfer: Option<(String, bool)>,
@@ -579,6 +580,7 @@ impl Connection {
             server,
             hash,
             read_jobs: Vec::new(),
+            velora_chat_files: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_transfer: None,
@@ -788,6 +790,10 @@ impl Connection {
                             }
                         }
                         ipc::Data::ChatMessage{text} => {
+                            // Velora: a file offered through the chat travels as a token.
+                            let Some(text) = conn.velora_chat_files.outgoing_chat(text) else {
+                                continue;
+                            };
                             let mut misc = Misc::new();
                             misc.set_chat_message(ChatMessage {
                                 text,
@@ -3479,28 +3485,21 @@ impl Connection {
                             }
                         }
                     }
-                    // Velora: a file sent through the chat of a remote session. The peer only
-                    // names the file; this device picks the folder (Settings, default Downloads).
-                    if !handle_fa && self.file {
-                        let prefix = crate::velora::CHAT_FILE_PREFIX;
-                        match fa.union.as_mut() {
-                            Some(file_action::Union::Receive(r)) if r.path.starts_with(prefix) => {
-                                match crate::velora::chat_file_target(&r.path[prefix.len()..]) {
-                                    Some(target) => {
-                                        r.path = target;
-                                        handle_fa = true;
-                                    }
-                                    None => {
-                                        let id = r.id;
-                                        self.send(fs::new_error(id, "Failed to save the file", 0))
-                                            .await;
-                                        return true;
-                                    }
-                                }
+                    // Velora: files sent through the chat of a remote session, both ways. An
+                    // upload only names the file and this device picks the folder (Settings,
+                    // default Downloads); a download asks for a file the user here offered.
+                    let mut _velora_local_path = false;
+                    if !handle_fa {
+                        match self.velora_chat_files.file_action(&mut fa, self.file) {
+                            crate::velora::ChatFileAction::NotChat => {}
+                            crate::velora::ChatFileAction::Handle { local_path } => {
+                                handle_fa = true;
+                                _velora_local_path = local_path;
                             }
-                            Some(file_action::Union::Cancel(_))
-                            | Some(file_action::Union::SendConfirm(_)) => handle_fa = true,
-                            _ => {}
+                            crate::velora::ChatFileAction::Reject(id, err) => {
+                                self.send(fs::new_error(id, err, 0)).await;
+                                return true;
+                            }
                         }
                     }
                     if handle_fa {
@@ -3577,6 +3576,8 @@ impl Connection {
                                 }
                                 _ => None,
                             };
+                            // A file offered in the chat was picked here, not named by the peer.
+                            let checked = if _velora_local_path { None } else { checked };
                             if let Some((path, job_id, allow_empty)) = checked {
                                 if !crate::common::is_peer_path_allowed(path, allow_empty) {
                                     log::warn!(
@@ -3845,6 +3846,11 @@ impl Connection {
                             id: d.id,
                             file_num: d.file_num,
                         });
+                        // Velora: the session window shows where a chat file was saved. It goes
+                        // through the same channel after WriteDone, so the file is complete.
+                        if let Some(text) = self.velora_chat_files.write_done(d.id) {
+                            self.send_to_cm(ipc::Data::ChatMessage { text });
+                        }
                     }
                     Some(file_response::Union::Digest(d)) => self.send_fs(ipc::FS::CheckDigest {
                         id: d.id,
@@ -3855,6 +3861,7 @@ impl Connection {
                         is_resume: d.is_resume,
                     }),
                     Some(file_response::Union::Error(e)) => {
+                        self.velora_chat_files.forget(e.id);
                         self.send_fs(ipc::FS::WriteError {
                             id: e.id,
                             file_num: e.file_num,
@@ -3885,6 +3892,10 @@ impl Connection {
                         }
                     }
                     Some(misc::Union::ChatMessage(c)) => {
+                        // Velora: file events are produced on this device, never by the peer.
+                        if c.text.starts_with(crate::velora::CHAT_CONTROL_PREFIX) {
+                            return true;
+                        }
                         self.send_to_cm(ipc::Data::ChatMessage { text: c.text });
                         self.chat_unanswered = true;
                         self.update_auto_disconnect_timer();

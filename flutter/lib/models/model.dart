@@ -368,6 +368,9 @@ class FfiModel with ChangeNotifier {
             .receive(int.parse(evt['id'] as String), evt['text'] ?? '');
       } else if (name == 'terminal_response') {
         parent.target?.routeTerminalResponse(evt);
+      } else if (name == 'file_dir' &&
+          (parent.target?.chatModel.isChatFileDirEvent(evt) ?? false)) {
+        // Velora: the file list of a download started from the session chat.
       } else if (name == 'file_dir') {
         parent.target?.fileModel.receiveFileDir(evt);
       } else if (name == 'empty_dirs') {

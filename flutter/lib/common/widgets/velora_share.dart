@@ -4,8 +4,8 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
 /// Android: files shared to Velora from another app ("Share > Velora"). The user picks a
-/// PC, Velora connects to it and sends the files through the session chat, so they land in
-/// the received-files folder of that PC (Downloads by default).
+/// PC or phone, Velora connects to it and sends the files through the session chat, so they land in
+/// the received-files folder of that device (Downloads by default).
 class VeloraShare {
   static List<String> _pending = [];
   static String? _targetId;
@@ -36,8 +36,8 @@ class VeloraShare {
     _pending = [];
     _targetId = null;
     showToast(files.length == 1
-        ? 'Enviando 1 arquivo para o PC...'
-        : 'Enviando ${files.length} arquivos para o PC...');
+        ? 'Enviando 1 arquivo...'
+        : 'Enviando ${files.length} arquivos...');
     for (final path in files) {
       ffi.chatModel.sendFile(path);
     }
@@ -108,15 +108,15 @@ class _TargetSheetState extends State<_TargetSheet> {
             Expanded(
               child: Text(
                   widget.count == 1
-                      ? 'Enviar 1 arquivo para um PC'
-                      : 'Enviar ${widget.count} arquivos para um PC',
+                      ? 'Enviar 1 arquivo para outro dispositivo'
+                      : 'Enviar ${widget.count} arquivos para outro dispositivo',
                   style: const TextStyle(
                       fontSize: 16, fontWeight: FontWeight.w600)),
             ),
           ]),
           const SizedBox(height: 4),
           const Text(
-              'O Velora conecta ao PC e o arquivo cai na pasta de recebidos dele (Downloads).',
+              'O Velora conecta ao PC ou celular e o arquivo vai para a pasta Downloads dele.',
               style: TextStyle(fontSize: 12)),
           if (peers.isNotEmpty) ...[
             const SizedBox(height: 8),
@@ -146,7 +146,7 @@ class _TargetSheetState extends State<_TargetSheet> {
                 controller: _id,
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(
-                    labelText: 'Código do PC', isDense: true),
+                    labelText: 'Código do dispositivo', isDense: true),
               ),
             ),
             const SizedBox(width: 8),

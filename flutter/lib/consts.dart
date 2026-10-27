@@ -131,6 +131,12 @@ const String kOptionHideElevateButtonInAcceptWindow =
 const String kOptionAllowRemoteConfigModification =
     "allow-remote-config-modification";
 const String kVeloraChatFilePrefix = 'velora-chat:';
+const String kVeloraChatAppPrefix = 'velora-chat-app:';
+const String kVeloraChatOfferPrefix = 'velora-offer:';
+// Chat texts that carry file events (CHAT_CONTROL_PREFIX in src/velora.rs).
+const String kVeloraChatControlPrefix = '\u0001velora:';
+const String kVeloraChatControlOffer = '\u0001velora:offer:';
+const String kVeloraChatControlReceived = '\u0001velora:received:';
 const String kOptionVeloraChatFilesDir = 'velora-chat-files-dir';
 const String kOptionVerificationMethod = "verification-method";
 const String kOptionApproveMode = "approve-mode";

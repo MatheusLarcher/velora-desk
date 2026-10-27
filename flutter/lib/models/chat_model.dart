@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io' as io;
 
 import 'package:dash_chat_2/dash_chat_2.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
@@ -352,6 +354,7 @@ class ChatModel with ChangeNotifier {
       return;
     }
     if (text.isEmpty) return;
+    if (await _handleFileControl(id, text)) return;
     if (desktopType == DesktopType.cm) {
       await showCmWindow();
     }
@@ -442,17 +445,29 @@ class ChatModel with ChangeNotifier {
     notifyListeners();
   }
 
-  // Velora: files sent through the chat of a remote session (job id -> file name).
+  // Velora: files sent through the chat of a session, both ways. The controlling side
+  // runs the transfers: it uploads its own files and downloads the ones the controlled
+  // side offers. Job ids are kept apart from the file manager's.
   static int _nextChatFileJob = 900000;
-  final Map<int, String> _chatFileJobs = {};
+  final Map<int, _VeloraChatFile> _chatFileJobs = {};
 
-  /// Only the controlling side of a remote session can send files to the device.
-  bool get canSendFile =>
-      _currentKey.connId == clientModeID && parent.target != null;
+  /// The open chat is a live session: the remote session window, or a connection to this
+  /// device (session window on a PC, chat tab on a phone).
+  bool get canSendFile {
+    final ffi = parent.target;
+    if (ffi == null) return false;
+    if (_currentKey.connId == clientModeID) return true;
+    if (!isConnManager && !isAndroid) return false;
+    return ffi.serverModel.clients.any((c) =>
+        c.id == _currentKey.connId && c.authorized && !c.disconnected);
+  }
 
-  void _addOwnNote(String text) {
-    insertMessage(_currentKey,
-        ChatMessage(text: text, user: me, createdAt: DateTime.now()));
+  /// Sends the Velora executable itself (Windows).
+  bool get canShareApp => isWindows && canSendFile;
+
+  void _addNote(MessageKey key, String text) {
+    insertMessage(
+        key, ChatMessage(text: text, user: me, createdAt: DateTime.now()));
     notifyListeners();
   }
 
@@ -464,22 +479,122 @@ class ChatModel with ChangeNotifier {
     await sendFile(path);
   }
 
-  /// Sends a local file to the peer; it lands in that PC's received-files folder.
-  Future<void> sendFile(String path) async {
+  Future<void> shareApp() async {
+    if (!canShareApp) return;
+    await sendFile(io.Platform.resolvedExecutable, app: true);
+  }
+
+  /// Sends a local file to the peer; it lands in that device's received-files folder.
+  Future<void> sendFile(String path, {bool app = false}) async {
     if (!canSendFile) return;
+    final key = _currentKey;
     final name = path.split(RegExp(r'[\\/]')).last;
+    _addNote(key, 'Enviando o arquivo "$name"...');
+    if (key.connId == clientModeID) {
+      final id = _nextChatFileJob++;
+      _chatFileJobs[id] = _VeloraChatFile(name, key, app: app);
+      await bind.sessionSendFiles(
+          sessionId: sessionId,
+          actId: id,
+          path: path,
+          to: '${app ? kVeloraChatAppPrefix : kVeloraChatFilePrefix}$name',
+          fileNum: 0,
+          includeHidden: false,
+          isRemote: false,
+          isDir: false);
+    } else {
+      // Controlled side: offer the file; the peer downloads it and answers in the chat.
+      var size = 0;
+      try {
+        size = await io.File(path).length();
+      } catch (_) {}
+      await bind.cmSendChat(
+          connId: key.connId,
+          msg: kVeloraChatControlOffer +
+              jsonEncode({'path': path, 'name': name, 'size': size, 'app': app}));
+    }
+  }
+
+  /// True for a chat event that carries a file event; it is handled here, not shown.
+  Future<bool> _handleFileControl(int id, String text) async {
+    if (!text.startsWith(kVeloraChatControlPrefix)) return false;
+    final offer = text.startsWith(kVeloraChatControlOffer);
+    final received = text.startsWith(kVeloraChatControlReceived);
+    Map<String, dynamic>? data;
+    try {
+      data = jsonDecode(text.substring(offer
+          ? kVeloraChatControlOffer.length
+          : kVeloraChatControlReceived.length)) as Map<String, dynamic>;
+    } catch (_) {}
+    if (data == null) return true;
+    if (offer && id == clientModeID) {
+      await _downloadOffer(data);
+    } else if (received && id != clientModeID) {
+      final path = '${data['path'] ?? ''}';
+      final name = '${data['name'] ?? ''}';
+      final where = await _afterReceived(path, data['app'] == true);
+      await receive(id, 'Arquivo "$name" recebido. $where');
+    }
+    return true;
+  }
+
+  Future<void> _downloadOffer(Map<String, dynamic> data) async {
+    final token = '${data['token'] ?? ''}';
+    final name = '${data['name'] ?? ''}'.trim();
+    if (token.isEmpty || name.isEmpty) return;
+    final target =
+        await bind.mainGetCommon(key: 'velora-chat-file-target:$name');
+    if (target.isEmpty) {
+      await receive(clientModeID,
+          'O outro lado enviou "$name", mas não foi possível salvar neste dispositivo.');
+      bind.sessionSendChat(
+          sessionId: sessionId,
+          text: 'Não consegui salvar o arquivo "$name" aqui.');
+      return;
+    }
+    final ffi = parent.target;
+    if (ffi == null) return;
     final id = _nextChatFileJob++;
-    _chatFileJobs[id] = name;
-    _addOwnNote('Enviando o arquivo "$name"...');
+    _chatFileJobs[id] = _VeloraChatFile(name, MessageKey(ffi.id, clientModeID),
+        incoming: true, localPath: target, app: data['app'] == true);
+    await receive(clientModeID, 'Recebendo o arquivo "$name"...');
     await bind.sessionSendFiles(
         sessionId: sessionId,
         actId: id,
-        path: path,
-        to: '$kVeloraChatFilePrefix$name',
+        path: '$kVeloraChatOfferPrefix$token',
+        to: target,
         fileNum: 0,
         includeHidden: false,
-        isRemote: false,
+        isRemote: true,
         isDir: false);
+  }
+
+  /// Makes a received file easy to find: on Android it goes to Downloads/Velora, on
+  /// Windows a copy of the app opens the folder with it selected. Returns where it is.
+  Future<String> _afterReceived(String path, bool app) async {
+    if (isAndroid) {
+      String? public;
+      try {
+        public = await platformFFI.invokeMethodWithResult<String>(
+            'velora_publish_download', path);
+      } catch (_) {}
+      if (public != null && public.isNotEmpty) return 'Salvo em $public.';
+    }
+    if (isWindows && app) {
+      // Give the writer a moment to release the file before Explorer selects it.
+      Future.delayed(const Duration(milliseconds: 500),
+          () => io.Process.run('explorer.exe', ['/select,', path]));
+    }
+    return 'Salvo em $path.';
+  }
+
+  bool isChatFileDirEvent(Map<String, dynamic> evt) {
+    try {
+      final id = (jsonDecode('${evt['value']}') as Map<String, dynamic>)['id'];
+      return _chatFileJobs.containsKey(id);
+    } catch (_) {
+      return false;
+    }
   }
 
   /// True when the job event belongs to a chat file, so the file manager ignores it.
@@ -487,19 +602,30 @@ class ChatModel with ChangeNotifier {
     final id = int.tryParse('${evt['id']}');
     if (id == null || !_chatFileJobs.containsKey(id)) return false;
     if (name == 'job_done') {
-      final fileName = _chatFileJobs.remove(id);
-      _addOwnNote('Arquivo "$fileName" enviado.');
-      showToast('Arquivo "$fileName" enviado.');
-      bind.sessionSendChat(
-          sessionId: sessionId,
-          text: 'Enviei o arquivo "$fileName". Ele está na pasta de arquivos '
-              'recebidos do Velora (por padrão, Downloads).');
+      final job = _chatFileJobs.remove(id)!;
+      if (job.incoming) {
+        _afterReceived(job.localPath, job.app).then((where) {
+          _addNote(job.key, 'Arquivo "${job.name}" recebido. $where');
+          showToast('Arquivo "${job.name}" recebido.');
+        });
+        bind.sessionSendChat(
+            sessionId: sessionId, text: 'Recebi o arquivo "${job.name}".');
+      } else {
+        _addNote(job.key, 'Arquivo "${job.name}" enviado.');
+        showToast('Arquivo "${job.name}" enviado.');
+      }
     } else if (name == 'job_error') {
-      final fileName = _chatFileJobs.remove(id);
-      final msg =
-          'Não foi possível enviar "$fileName": ${evt['err'] ?? 'erro desconhecido'}';
-      _addOwnNote(msg);
+      final job = _chatFileJobs.remove(id)!;
+      final msg = job.incoming
+          ? 'Não foi possível receber "${job.name}": ${evt['err'] ?? 'erro desconhecido'}'
+          : 'Não foi possível enviar "${job.name}": ${evt['err'] ?? 'erro desconhecido'}';
+      _addNote(job.key, msg);
       showToast(msg);
+      if (job.incoming) {
+        bind.sessionSendChat(
+            sessionId: sessionId,
+            text: 'Não consegui receber o arquivo "${job.name}".');
+      }
     }
     return true;
   }
@@ -614,6 +740,18 @@ class ChatModel with ChangeNotifier {
   void closeVoiceCall() {
     bind.sessionCloseVoiceCall(sessionId: sessionId);
   }
+}
+
+class _VeloraChatFile {
+  final String name;
+  final MessageKey key;
+  // A download of a file the peer offered (otherwise an upload).
+  final bool incoming;
+  final String localPath;
+  final bool app;
+
+  _VeloraChatFile(this.name, this.key,
+      {this.incoming = false, this.localPath = '', this.app = false});
 }
 
 enum VoiceCallStatus {

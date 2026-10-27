@@ -105,7 +105,22 @@ class ChatPage extends StatelessWidget implements PageShape {
                     readOnly: readOnly,
                     inputOptions: InputOptions(
                       leading: [
-                        if (chatModel.canSendFile && !readOnly)
+                        if (chatModel.canShareApp && !readOnly)
+                          PopupMenuButton<int>(
+                            tooltip: 'Enviar arquivo',
+                            icon: Icon(Icons.attach_file_rounded,
+                                color: MyTheme.accent),
+                            onSelected: (v) => v == 0
+                                ? chatModel.pickAndSendFile()
+                                : chatModel.shareApp(),
+                            itemBuilder: (_) => [
+                              _attachItem(0, Icons.insert_drive_file_rounded,
+                                  'Enviar arquivo'),
+                              _attachItem(
+                                  1, Icons.share_rounded, 'Compartilhar o Velora'),
+                            ],
+                          )
+                        else if (chatModel.canSendFile && !readOnly)
                           IconButton(
                             tooltip: 'Enviar arquivo',
                             icon: Icon(Icons.attach_file_rounded,
@@ -184,6 +199,17 @@ class ChatPage extends StatelessWidget implements PageShape {
           },
         ),
       ),
+    );
+  }
+
+  PopupMenuItem<int> _attachItem(int value, IconData icon, String label) {
+    return PopupMenuItem<int>(
+      value: value,
+      child: Row(children: [
+        Icon(icon, size: 18, color: MyTheme.accent),
+        const SizedBox(width: 10),
+        Text(label),
+      ]),
     );
   }
 }

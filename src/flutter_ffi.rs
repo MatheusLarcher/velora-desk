@@ -2730,6 +2730,9 @@ pub fn main_get_common(key: String) -> String {
         return crate::velora::running_outside_installation().to_string();
     } else if key == crate::velora::OPTION_CHAT_FILES_DIR {
         return crate::velora::chat_files_dir().to_string_lossy().into_owned();
+    } else if let Some(name) = key.strip_prefix("velora-chat-file-target:") {
+        // Where a file the peer offered in the chat is saved on this device.
+        return crate::velora::chat_file_target(name).unwrap_or_default();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

@@ -1,5 +1,8 @@
 use base::config::keys;
-use hbb_common::{config, log};
+use hbb_common::{
+    config, log,
+    message_proto::{file_action, FileAction},
+};
 
 const APP_NAME: &str = "Velora";
 const RENDEZVOUS_SERVER: &str = match option_env!("VELORA_RENDEZVOUS_SERVER") {
@@ -145,16 +148,18 @@ pub const CHAT_FILE_PREFIX: &str = "velora-chat:";
 
 /// The configured folder, or the Downloads folder of the user of this device.
 pub fn chat_files_dir() -> std::path::PathBuf {
-    let custom = config::Config::get_option(OPTION_CHAT_FILES_DIR);
-    if !custom.trim().is_empty() {
-        return std::path::PathBuf::from(custom.trim());
-    }
+    // Android only writes inside the app folder; the app then moves the file to
+    // Downloads/Velora, so no custom folder applies there.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         config::Config::get_home().join("Download")
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        let custom = config::Config::get_option(OPTION_CHAT_FILES_DIR);
+        if !custom.trim().is_empty() {
+            return std::path::PathBuf::from(custom.trim());
+        }
         crate::platform::get_active_user_home()
             .unwrap_or_else(config::Config::get_home)
             .join("Downloads")
@@ -164,11 +169,19 @@ pub fn chat_files_dir() -> std::path::PathBuf {
 /// Full path for a chat file named by the peer. Only the file name is kept, so the peer
 /// cannot write outside the folder, and an existing file is never overwritten.
 pub fn chat_file_target(peer_name: &str) -> Option<String> {
-    let name = peer_name
+    // Characters Windows refuses in a name (':' would also open an alternate data stream).
+    let name: String = peer_name
         .rsplit(|c| c == '/' || c == '\\')
         .next()
         .unwrap_or_default()
-        .trim();
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let name = name.trim();
     if name.is_empty() || name == "." || name == ".." {
         return None;
     }
@@ -195,6 +208,138 @@ pub fn chat_file_target(peer_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Same as `CHAT_FILE_PREFIX`, for a copy of the Velora app itself: the receiving PC opens
+/// the folder with the file selected.
+pub const CHAT_APP_PREFIX: &str = "velora-chat-app:";
+/// Path the controlling side asks for to download a file the controlled side offered.
+pub const CHAT_OFFER_PREFIX: &str = "velora-offer:";
+/// Chat texts that carry file events instead of words. They never reach the peer as typed
+/// text and the interface does not show them.
+pub const CHAT_CONTROL_PREFIX: &str = "\u{1}velora:";
+const CHAT_CONTROL_OFFER: &str = "\u{1}velora:offer:";
+const CHAT_CONTROL_RECEIVED: &str = "\u{1}velora:received:";
+
+/// What the connection does with a file action of the peer.
+pub enum ChatFileAction {
+    /// Not a chat file: the usual permission rules apply.
+    NotChat,
+    /// A chat file. `local_path` is true when the path was chosen on this device, not by
+    /// the peer.
+    Handle { local_path: bool },
+    /// A chat file that cannot be served: (job id, error).
+    Reject(i32, &'static str),
+}
+
+/// Files sent through the chat of one connection, in both directions.
+#[derive(Default)]
+pub struct ChatFiles {
+    /// Files the user of this device offered to the peer: token -> local path.
+    offers: std::collections::HashMap<String, String>,
+    /// Peer uploads being written here: job id -> (target path, is the app).
+    writes: std::collections::HashMap<i32, (String, bool)>,
+    /// Offered files being read by the peer.
+    reads: std::collections::HashSet<i32>,
+}
+
+impl ChatFiles {
+    /// Chat text written on this device, before it goes to the peer. An offer keeps the
+    /// local path here and only a token travels. `None` drops the text.
+    pub fn outgoing_chat(&mut self, text: String) -> Option<String> {
+        let Some(json) = text.strip_prefix(CHAT_CONTROL_OFFER) else {
+            return if text.starts_with(CHAT_CONTROL_PREFIX) {
+                None
+            } else {
+                Some(text)
+            };
+        };
+        let v: serde_json::Value = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("Invalid chat file offer: {e}");
+                return None;
+            }
+        };
+        let path = v["path"].as_str().unwrap_or_default().to_owned();
+        if path.is_empty() {
+            return None;
+        }
+        let token = format!("{:016x}", hbb_common::rand::random::<u64>());
+        let offer = serde_json::json!({
+            "token": token,
+            "name": v["name"],
+            "size": v["size"],
+            "app": v["app"],
+        });
+        self.offers.insert(token, path);
+        Some(format!("{CHAT_CONTROL_OFFER}{offer}"))
+    }
+
+    /// Recognizes the file actions of chat files and rewrites their paths.
+    pub fn file_action(&mut self, fa: &mut FileAction, file_allowed: bool) -> ChatFileAction {
+        match fa.union.as_mut() {
+            Some(file_action::Union::Receive(r)) if file_allowed => {
+                let (name, app) = if let Some(n) = r.path.strip_prefix(CHAT_APP_PREFIX) {
+                    (n.to_owned(), true)
+                } else if let Some(n) = r.path.strip_prefix(CHAT_FILE_PREFIX) {
+                    (n.to_owned(), false)
+                } else {
+                    return ChatFileAction::NotChat;
+                };
+                match chat_file_target(&name) {
+                    Some(target) => {
+                        self.writes.insert(r.id, (target.clone(), app));
+                        r.path = target;
+                        ChatFileAction::Handle { local_path: false }
+                    }
+                    None => ChatFileAction::Reject(r.id, "Failed to save the file"),
+                }
+            }
+            Some(file_action::Union::Send(s)) => {
+                let Some(token) = s.path.strip_prefix(CHAT_OFFER_PREFIX) else {
+                    return ChatFileAction::NotChat;
+                };
+                match self.offers.get(token) {
+                    Some(path) => {
+                        s.path = path.clone();
+                        self.reads.insert(s.id);
+                        ChatFileAction::Handle { local_path: true }
+                    }
+                    None => ChatFileAction::Reject(s.id, "The file is no longer available"),
+                }
+            }
+            Some(file_action::Union::Cancel(c)) if self.is_job(c.id) => {
+                self.forget(c.id);
+                ChatFileAction::Handle { local_path: false }
+            }
+            Some(file_action::Union::SendConfirm(c)) if self.is_job(c.id) => {
+                ChatFileAction::Handle { local_path: false }
+            }
+            _ => ChatFileAction::NotChat,
+        }
+    }
+
+    fn is_job(&self, id: i32) -> bool {
+        self.writes.contains_key(&id) || self.reads.contains(&id)
+    }
+
+    pub fn forget(&mut self, id: i32) {
+        self.writes.remove(&id);
+        self.reads.remove(&id);
+    }
+
+    /// After the last block of an upload: the message that tells the interface of this
+    /// device where the file is.
+    pub fn write_done(&mut self, id: i32) -> Option<String> {
+        let (path, app) = self.writes.remove(&id)?;
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let event = serde_json::json!({ "path": path, "name": name, "app": app });
+        Some(format!("{CHAT_CONTROL_RECEIVED}{event}"))
+    }
 }
 
 /// True when this copy runs from somewhere else than the installation of this PC. Such a

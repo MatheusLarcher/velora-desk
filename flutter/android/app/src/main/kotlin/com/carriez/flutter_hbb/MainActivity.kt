@@ -15,6 +15,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.ClipboardManager
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
 import android.os.Bundle
 import android.os.Build
 import android.os.IBinder
@@ -455,6 +458,17 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(files)
                 }
+                "velora_publish_download" -> {
+                    val path = call.arguments as? String
+                    if (path == null) {
+                        result.success(null)
+                    } else {
+                        thread {
+                            val published = publishDownload(File(path))
+                            runOnUiThread { result.success(published) }
+                        }
+                    }
+                }
                 PICK_IMPORT_FILES -> {
                     if (pendingPicker != null) {
                         result.error("picker_in_progress", "Another document picker is already open", null)
@@ -831,6 +845,43 @@ class MainActivity : FlutterActivity() {
         val parent = runCatching { destinationDir.canonicalFile }.getOrNull() ?: return null
         val child = runCatching { File(parent, name).canonicalFile }.getOrNull() ?: return null
         return child.takeIf { it.path.startsWith(parent.path + File.separator) }
+    }
+
+    // A file received in a session chat is written to the app folder, which file managers
+    // do not show. It is moved to Downloads/Velora; returns that folder, or null when the
+    // file stays where it was.
+    private fun publishDownload(source: File): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val safeSource = canonicalExportSource(source.path)?.takeIf { it.isFile } ?: return null
+        return try {
+            val mime = MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(safeSource.extension.lowercase())
+                ?: "application/octet-stream"
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeSource.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Velora")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            try {
+                contentResolver.openOutputStream(uri, "w")?.use { output ->
+                    FileInputStream(safeSource).use { input -> input.copyTo(output) }
+                } ?: throw IllegalStateException("No output stream for $uri")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+            safeSource.delete()
+            "Downloads/Velora"
+        } catch (e: Exception) {
+            Log.e(logTag, "Failed to move $safeSource to Downloads", e)
+            null
+        }
     }
 
     private fun copyDocumentToFile(uri: Uri, destination: File): Boolean {

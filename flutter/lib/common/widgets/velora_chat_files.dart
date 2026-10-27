@@ -48,6 +48,13 @@ class _VeloraChatFolderSettingState extends State<VeloraChatFolderSetting> {
 
   @override
   Widget build(BuildContext context) {
+    // Android only writes inside the app folder; received files are then moved to
+    // Downloads/Velora, so there is no folder to choose.
+    if (isAndroid) {
+      return const Text(
+          'Arquivos enviados pelo chat de uma sessão vão para a pasta Downloads/Velora.',
+          style: TextStyle(fontSize: 12));
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
