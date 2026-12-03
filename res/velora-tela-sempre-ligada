@@ -1,0 +1,96 @@
+#!/bin/bash
+# Velora: mantém a tela do PC visível para o acesso remoto mesmo com o monitor desligado.
+#
+# No Wayland (e em vários casos no X11), ao desligar um monitor DisplayPort/HDMI o kernel deixa
+# de enxergá-lo e a sessão gráfica fica sem nenhuma tela: o Velora não tem o que transmitir e a
+# conexão falha. Este comando salva a identificação (EDID) dos monitores ligados agora e manda o
+# kernel manter essas portas sempre ativas com ela, como se o monitor nunca desligasse.
+#
+# Uso:  velora-tela-sempre-ligada            aplica (rode com os monitores LIGADOS)
+#       velora-tela-sempre-ligada --desfazer volta ao normal
+# Vale a partir da próxima reinicialização. Trocou o monitor ou a porta? Rode de novo.
+
+set -euo pipefail
+
+NAME=velora-tela-sempre-ligada
+EDID_DIR=/lib/firmware/edid
+GRUB_CFG=/etc/default/grub.d/$NAME.cfg
+HOOK=/etc/initramfs-tools/hooks/$NAME
+
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v pkexec >/dev/null 2>&1; then
+        exec pkexec "$(readlink -f "$0")" "$@"
+    fi
+    exec sudo "$(readlink -f "$0")" "$@"
+fi
+
+update_boot() {
+    if command -v update-initramfs >/dev/null 2>&1; then
+        update-initramfs -u >/dev/null
+    fi
+    update-grub >/dev/null 2>&1 || grub-mkconfig -o /boot/grub/grub.cfg >/dev/null
+}
+
+undo() {
+    rm -f "$GRUB_CFG" "$HOOK" "$EDID_DIR"/velora-*.bin
+    update_boot
+    echo "Pronto: a correção foi removida. Reinicie o PC para valer."
+}
+
+apply() {
+    if ! command -v update-grub >/dev/null 2>&1 && ! command -v grub-mkconfig >/dev/null 2>&1; then
+        echo "Este PC não usa GRUB; aplique os parâmetros do kernel manualmente." >&2
+        exit 1
+    fi
+
+    local firmware=() video=() name connector
+    mkdir -p "$EDID_DIR"
+    rm -f "$EDID_DIR"/velora-*.bin
+    for dir in /sys/class/drm/card*-*; do
+        name=$(basename "$dir")
+        connector=${name#card*-}
+        case "$connector" in eDP-* | LVDS-* | DSI-* | Writeback-*) continue ;; esac
+        [ "$(cat "$dir/status" 2>/dev/null)" = connected ] || continue
+        # Arquivos do sysfs dizem tamanho 0; só lendo dá para saber se há EDID.
+        [ "$(wc -c <"$dir/edid" 2>/dev/null || echo 0)" -gt 0 ] || continue
+        cp "$dir/edid" "$EDID_DIR/velora-$connector.bin"
+        firmware+=("$connector:edid/velora-$connector.bin")
+        video+=("video=$connector:e")
+        echo "Monitor mantido ligado: $connector"
+    done
+
+    if [ ${#firmware[@]} -eq 0 ]; then
+        echo "Nenhum monitor externo ligado agora. Ligue o monitor e rode de novo." >&2
+        exit 1
+    fi
+
+    local params
+    params="drm.edid_firmware=$(IFS=,; echo "${firmware[*]}") ${video[*]}"
+    mkdir -p "$(dirname "$GRUB_CFG")"
+    cat >"$GRUB_CFG" <<EOF
+# Criado por $NAME (Velora). Para desfazer: $NAME --desfazer
+GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT $params"
+EOF
+
+    # Placas que carregam o driver de vídeo no initramfs precisam do EDID lá dentro.
+    if [ -d /etc/initramfs-tools/hooks ]; then
+        cat >"$HOOK" <<'EOF'
+#!/bin/sh
+# Criado por velora-tela-sempre-ligada (Velora).
+[ "$1" = prereqs ] && exit 0
+. /usr/share/initramfs-tools/hook-functions
+mkdir -p "$DESTDIR/lib/firmware/edid"
+cp /lib/firmware/edid/velora-*.bin "$DESTDIR/lib/firmware/edid/" 2>/dev/null || true
+EOF
+        chmod 755 "$HOOK"
+    fi
+
+    update_boot
+    echo "Pronto. Reinicie o PC; depois disso o Velora conecta mesmo com o monitor desligado."
+}
+
+case "${1:-}" in
+    --desfazer | --undo) undo ;;
+    "") apply ;;
+    *) echo "Uso: $NAME [--desfazer]" >&2; exit 2 ;;
+esac

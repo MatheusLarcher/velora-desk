@@ -5,6 +5,14 @@ set -e
 case $1 in
     purge)
 		rm -rf /root/.config/rustdesk || true
+		# Desfaz o velora-tela-sempre-ligada, se tiver sido aplicado.
+		if [ -e /etc/default/grub.d/velora-tela-sempre-ligada.cfg ]; then
+			rm -f /etc/default/grub.d/velora-tela-sempre-ligada.cfg \
+				/etc/initramfs-tools/hooks/velora-tela-sempre-ligada \
+				/lib/firmware/edid/velora-*.bin
+			if command -v update-initramfs >/dev/null 2>&1; then update-initramfs -u || true; fi
+			if command -v update-grub >/dev/null 2>&1; then update-grub || true; fi
+		fi
         ;;
 esac
 
