@@ -70,6 +70,8 @@ pub mod input_service {
 
 mod connection;
 mod login_failure_check;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub(crate) mod keep_awake;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
 #[cfg(windows)]

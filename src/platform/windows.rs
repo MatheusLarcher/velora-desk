@@ -3188,6 +3188,14 @@ pub fn is_process_consent_running() -> ResultType<bool> {
 pub struct WakeLock(u32);
 // Failed to compile keepawake-rs on i686
 impl WakeLock {
+    pub fn for_remote_availability() -> ResultType<Self> {
+        let flag = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+        if unsafe { SetThreadExecutionState(flag) } == 0 {
+            hbb_common::bail!("SetThreadExecutionState could not prevent automatic sleep");
+        }
+        Ok(Self(flag))
+    }
+
     pub fn new(display: bool, idle: bool, sleep: bool) -> Self {
         let mut flag = ES_CONTINUOUS;
         if display {

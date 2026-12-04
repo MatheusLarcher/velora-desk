@@ -1403,6 +1403,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       whitelist(),
       idWhitelist(),
       ...autoDisconnect(context),
+      if (isLinux || isWindows || isMacOS)
+        Tooltip(
+          message: translate('keep-awake-while-receiving-tip'),
+          child: _OptionCheckBox(context,
+              'Keep this computer available for remote access',
+              kOptionKeepAwakeWhileReceiving, enabled: enabled),
+        ),
       _OptionCheckBox(context, 'keep-awake-during-incoming-sessions-label',
           kOptionKeepAwakeDuringIncomingSessions,
           reverse: false, enabled: enabled),

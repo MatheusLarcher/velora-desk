@@ -278,6 +278,8 @@ impl RendezvousMediator {
                 sleep(1.).await;
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        crate::server::keep_awake::start();
         crate::hbbs_http::sync::start();
         #[cfg(target_os = "windows")]
         if crate::platform::is_installed() && crate::is_server() {
