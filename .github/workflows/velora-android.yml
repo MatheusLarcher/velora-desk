@@ -120,6 +120,18 @@ jobs:
             x86_64) ./flutter/ndk_x64.sh ;;
           esac
 
+      # Both builds run at once, and Maven Central answers 429 (Too Many
+      # Requests) when they download the Gradle dependencies together. The cache
+      # keeps later builds off Maven Central; the retry below covers a cold cache.
+      - name: Cache Gradle dependencies
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: velora-gradle-${{ hashFiles('flutter/android/**/*.gradle', 'flutter/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: velora-gradle-
+
       - name: Build Velora APK
         shell: bash
         env:
@@ -135,7 +147,14 @@ jobs:
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.job.libdir }}/libc++_shared.so $jni/
           cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so $jni/librustdesk.so
           pushd flutter
-          flutter build apk --release --target-platform ${{ matrix.job.platform }} --split-per-abi
+          ok=
+          for wait in 60 180 0; do
+            if flutter build apk --release --target-platform ${{ matrix.job.platform }} --split-per-abi; then
+              ok=1; break
+            fi
+            [ "$wait" -gt 0 ] && { echo "Build failed, retrying in ${wait}s (Maven Central may be rate limiting)"; sleep "$wait"; }
+          done
+          [ -n "$ok" ] || exit 1
           popd
           mkdir -p out
           mv flutter/build/app/outputs/flutter-apk/app-${{ matrix.job.abi }}-release.apk out/Velora-${{ matrix.job.arch }}-unsigned.apk
