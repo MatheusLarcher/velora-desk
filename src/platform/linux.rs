@@ -1069,6 +1069,10 @@ pub fn start_os_service() {
     check_if_stop_service();
     stop_rustdesk_servers();
     start_uinput_service();
+    // The user `--server` runs outside a login session, where polkit only grants it the "idle"
+    // inhibitor, so the machine can still be suspended. This root process is always allowed the
+    // "sleep" inhibitor; it reads the same server options, so the setting still controls it.
+    crate::server::keep_awake::start();
 
     std::thread::spawn(|| {
         allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
