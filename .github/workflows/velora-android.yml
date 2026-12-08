@@ -49,9 +49,18 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake curl gcc-multilib git g++ g++-multilib \
-            libclang-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget
+          # Some runner images come up with only the Microsoft apt source, so every Ubuntu package
+          # is "not found". Add the Ubuntu archive when it is missing and retry transient failures.
+          if ! grep -rqsE "archive\.ubuntu\.com|azure\.archive\.ubuntu\.com" /etc/apt/sources.list /etc/apt/sources.list.d/; then
+            . /etc/os-release
+            echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME main universe" | sudo tee /etc/apt/sources.list.d/ubuntu-fallback.list
+          fi
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y clang cmake curl gcc-multilib git g++ g++-multilib \
+              libclang-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 20
+          done
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
