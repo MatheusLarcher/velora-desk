@@ -1590,6 +1590,35 @@ fn get_envs_of_newest<'a>(
     get_envs_where(uid, process_pat, names, true, |_| true)
 }
 
+/// Whether nothing listens on this session bus any more. A process can outlive its session (a portal
+/// started under `dbus-run-session`, say), and a server given its environment cannot capture.
+/// Anything but a plain unix address, or an error that does not prove the bus is gone, says no.
+fn is_session_bus_gone(address: &str) -> bool {
+    use std::{
+        io::ErrorKind,
+        os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixStream},
+        },
+    };
+    if address.contains(|c| c == ';' || c == '%') {
+        return false;
+    }
+    let socket = address.strip_prefix("unix:").and_then(|keys| {
+        keys.split(',').find_map(|key| match key.split_once('=')? {
+            ("path", path) => SocketAddr::from_pathname(path).ok(),
+            ("abstract", name) => SocketAddr::from_abstract_name(name).ok(),
+            _ => None,
+        })
+    });
+    socket.map_or(false, |socket| {
+        matches!(
+            UnixStream::connect_addr(&socket).map_err(|e| e.kind()),
+            Err(ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+        )
+    })
+}
+
 /// `get_envs` with the caller's own process order and its own notion of a complete answer, told
 /// how many of `names` the process carries: the first process `accept` takes wins outright, and
 /// the count-based ranking is only the fallback for when no process is accepted at all.
@@ -1628,6 +1657,8 @@ where
     let mut best = empty.clone();
     let mut best_count = 0usize;
     let mut best_mask: u64 = 0;
+    let login_bus = format!("unix:path=/run/user/{uid_num}/bus");
+    let mut nested = None;
 
     // Iterate /proc to find matching processes. `newest_first` is only for `get_envs_of_newest`,
     // whose callers need the last PID-ordered match their `ps ... | tail -1` pipelines took;
@@ -1710,8 +1741,26 @@ where
             }
         }
 
+        let bus = found
+            .get("DBUS_SESSION_BUS_ADDRESS")
+            .map_or("", |v| v.as_str());
+        if is_session_bus_gone(bus) {
+            continue;
+        }
+
         if accept(found_count) {
-            return found;
+            // A session nested in the login one (`dbus-run-session`) matches the same patterns
+            // and is newer, so it only answers when no process of the login session does.
+            if bus.split(',').next() == Some(login_bus.as_str()) {
+                return found;
+            }
+            if nested.is_none() {
+                if bus.is_empty() {
+                    return found;
+                }
+                nested = Some(found);
+            }
+            continue;
         }
 
         if found_count > best_count || (found_count == best_count && found_mask > best_mask) {
@@ -1721,7 +1770,67 @@ where
         }
     }
 
-    best
+    nested.unwrap_or(best)
+}
+
+#[cfg(test)]
+mod session_env_tests {
+    use super::*;
+    use std::{
+        os::unix::net::UnixListener,
+        process::{Child, Stdio},
+    };
+
+    const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+
+    /// Waits on its stdin, so it ends when the returned child is dropped.
+    fn process_on_bus(tag: &str, bus: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", "read _", tag])
+            .env(BUS, bus)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn bus_of_newest(tag: &str) -> String {
+        let uid = unsafe { hbb_common::libc::getuid() }.to_string();
+        get_envs_of_newest(&uid, tag, &[BUS]).remove(BUS).unwrap()
+    }
+
+    #[test]
+    fn skips_leftover_process_of_a_closed_session() {
+        let tag = format!("velora-closed-session-{}", std::process::id());
+        let socket = std::env::temp_dir().join(&tag);
+        let _live = UnixListener::bind(&socket).unwrap();
+        let live = format!("unix:path={}", socket.display());
+        let _desktop = process_on_bus(&tag, &live);
+        let _by_path = process_on_bus(&tag, &format!("unix:path={}-gone,guid=0", socket.display()));
+        let _by_name = process_on_bus(&tag, &format!("unix:abstract={}-gone", socket.display()));
+
+        let found = bus_of_newest(&tag);
+        std::fs::remove_file(&socket).ok();
+        assert_eq!(found, live);
+    }
+
+    #[test]
+    fn prefers_the_login_session_over_a_newer_nested_one() {
+        let login = format!("unix:path=/run/user/{}/bus", unsafe {
+            hbb_common::libc::getuid()
+        });
+        if is_session_bus_gone(&login) {
+            return; // No login session on this machine to prefer.
+        }
+        let tag = format!("velora-nested-session-{}", std::process::id());
+        let socket = std::env::temp_dir().join(&tag);
+        let _nested_bus = UnixListener::bind(&socket).unwrap();
+        let _desktop = process_on_bus(&tag, &login);
+        let _nested = process_on_bus(&tag, &format!("unix:path={}", socket.display()));
+
+        let found = bus_of_newest(&tag);
+        std::fs::remove_file(&socket).ok();
+        assert_eq!(found, login);
+    }
 }
 
 /// True when `pred` accepts the `/proc/<pid>/<file>` of any process, NULs turned into spaces,
